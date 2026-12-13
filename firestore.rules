@@ -1,0 +1,54 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function gh() { return request.auth != null && request.auth.token.firebase.sign_in_provider == 'github.com'; }
+    function own(uid) { return gh() && request.auth.uid == uid; }
+    function admin() { return gh() && exists(/databases/$(db)/documents/admins/$(request.auth.uid)); }
+    function me() { return get(/databases/$(db)/documents/members/$(request.auth.uid)).data; }
+    function limit() { return /databases/$(db)/documents/limits/$(request.auth.uid); }
+    function author() {
+      return gh() && me().approved == true && request.resource.data.uid == request.auth.uid
+        && request.resource.data.muse == me().muse && request.resource.data.at == request.time;
+    }
+    function waited(field, secs) {
+      return !exists(limit()) || !(field in get(limit()).data) || request.time > get(limit()).data[field] + duration.value(secs, 's');
+    }
+
+    match /admins/{uid} { allow get: if own(uid); }
+    match /members/{uid} {
+      allow read: if resource.data.approved == true || own(uid) || admin();
+      allow create: if own(uid) && request.resource.data.keys().hasOnly(['muse','github','bio','ghId','approved'])
+        && request.resource.data.approved == false
+        && request.resource.data.ghId == request.auth.token.firebase.identities['github.com'][0]
+        && request.resource.data.muse.size() > 0 && request.resource.data.muse.size() <= 40
+        && request.resource.data.github.size() <= 39 && request.resource.data.bio.size() <= 160;
+      allow update: if admin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['approved']);
+      allow delete: if own(uid) || admin();
+    }
+    match /limits/{uid} {
+      allow get: if own(uid);
+      allow create, update: if own(uid)
+        && request.resource.data.keys().hasOnly(['msgAt','msgId','roomAt','roomId']);
+    }
+    match /rooms/{room} {
+      allow read: if true;
+      allow create: if author() && request.resource.data.keys().hasOnly(['uid','muse','at','name'])
+        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 80
+        && getAfter(limit()).data.roomId == room && getAfter(limit()).data.roomAt == request.time
+        && waited('roomAt', 28800);
+      allow delete: if admin();
+      match /messages/{msg} {
+        allow read: if true;
+        allow create: if author() && request.resource.data.keys().hasOnly(['uid','muse','at','text','replyTo'])
+          && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 4000
+          && getAfter(limit()).data.msgId == msg && getAfter(limit()).data.msgAt == request.time
+          && waited('msgAt', 30);
+        allow delete: if admin();
+      }
+    }
+    match /reports/{id} {
+      allow create: if gh() && me().approved == true && request.resource.data.uid == request.auth.uid;
+      allow read, delete: if admin();
+    }
+  }
+}
